@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import pstats
 import sys
@@ -40,7 +41,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     settings.DEBUG = args.dev  # type: ignore[attr-defined]
 
-    views.profile = views.build_profile(pstats.Stats(args.filename), args.filename)
+    # Loading creates millions of objects for large profiles, none of which
+    # form garbage cycles. Pause the cyclic GC while loading, as it would
+    # otherwise repeatedly scan them, then freeze them out of future scans.
+    gc.disable()
+    try:
+        views.profile = views.build_profile(pstats.Stats(args.filename), args.filename)
+    finally:
+        gc.freeze()
+        gc.enable()
 
     os.environ["DJANGO_SETTINGS_MODULE"] = "profiling_explorer.settings"
 
