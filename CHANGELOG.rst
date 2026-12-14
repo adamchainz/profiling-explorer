@@ -2,8 +2,8 @@
 Changelog
 =========
 
-Unreleased
-----------
+1.4.0 (2026-12-14)
+------------------
 
 * Shorten standard library and installed package paths on Windows.
 
