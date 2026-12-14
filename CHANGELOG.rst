@@ -15,6 +15,8 @@ Unreleased
 
 * Load large profiles faster, around 2.5 times faster for a 70MB file.
 
+  `PR #74 <https://github.com/adamchainz/profiling-explorer/pull/74>`__.
+
 1.3.1 (2026-10-29)
 ------------------
 
