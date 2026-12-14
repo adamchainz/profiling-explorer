@@ -7,6 +7,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from importlib.resources import files as resource_files
+from operator import attrgetter
 from typing import Any
 from urllib.parse import urlencode
 
@@ -44,6 +45,12 @@ class Row(RowStats):
     is_file: bool
 
 
+# A raw pstats edge: (primitive calls, total calls, internal time, cumulative
+# time). Converted to RowStats on demand, since large profiles have millions of
+# edges but only a few get viewed.
+Edge = tuple[int, int, float, float]
+
+
 @dataclass(slots=True)
 class Profile:
     filename: str
@@ -51,8 +58,8 @@ class Profile:
     total_time_ms: int
     rows: list[Row]
     rows_by_id: dict[str, Row]
-    callers_map: defaultdict[str, dict[str, RowStats]]
-    callees_map: defaultdict[str, dict[str, RowStats]]
+    callers_map: dict[str, dict[str, Edge]]
+    callees_map: defaultdict[str, dict[str, Edge]]
 
 
 # Populated by main()
@@ -114,21 +121,33 @@ def _row_id_from_pstats_key(key: tuple[str, int, str]) -> str:
 
 
 def build_profile(s: pstats.Stats, path: str) -> Profile:
-    s.sort_stats("cumulative")
     total_calls: int = s.total_calls  # type: ignore[attr-defined]
     total_time_ms = round(s.total_tt * 1000)  # type: ignore[attr-defined]
+    stats: dict[tuple[str, int, str], Any] = s.stats  # type: ignore[attr-defined]
     rows = []
     rows_by_id = {}
-    callers_map: defaultdict[str, dict[str, RowStats]] = defaultdict(dict)
-    callees_map: defaultdict[str, dict[str, RowStats]] = defaultdict(dict)
+    callers_map: dict[str, dict[str, Edge]] = {}
+    callees_map: defaultdict[str, dict[str, Edge]] = defaultdict(dict)
+    # Each file and function appears many times across rows and edges, so
+    # cache the per-file and per-function work.
+    shorten_cache: dict[str, str] = {}
     is_file_cache: dict[str, bool] = {}
-    for key in s.fcn_list:  # type: ignore[attr-defined]
+    row_ids: dict[tuple[str, int, str], str] = {}
+
+    for key, (_, calls, tottime, cumtime, _) in stats.items():
         filename, lineno, funcname = key
-        _, calls, tottime, cumtime, callers = s.stats[key]  # type: ignore[attr-defined]
-        full_filename, short_filename, funcname = _shorten_filename_function(
-            filename, funcname
-        )
-        row_id = _row_id_from_pstats_key(key)
+        if filename == "~":
+            full_filename, short_filename, funcname = _shorten_filename_function(
+                filename, funcname
+            )
+        else:
+            full_filename = filename
+            if filename not in shorten_cache:
+                shorten_cache[filename] = _shorten_filename_function(
+                    filename, funcname
+                )[1]
+            short_filename = shorten_cache[filename]
+        row_id = row_ids[key] = _row_id(full_filename, lineno, funcname)
         if full_filename not in is_file_cache:
             is_file_cache[full_filename] = bool(full_filename) and os.path.isfile(
                 full_filename
@@ -152,26 +171,20 @@ def build_profile(s: pstats.Stats, path: str) -> Profile:
         )
         rows.append(row)
         rows_by_id[row_id] = row
-        for caller_key, (callee_calls, _, __, callee_cumtime) in callers.items():
-            caller_id = _row_id_from_pstats_key(caller_key)
-            callee_cumulative_ms = round(callee_cumtime * 1_000)
-            edge = RowStats(
-                calls=callee_calls,
-                calls_pct=min(100.0, callee_calls / total_calls * 100)
-                if total_calls
-                else 0.0,
-                internal_ms=None,
-                cumulative_ms=callee_cumulative_ms,
-                cumulative_ms_pct=(
-                    min(100.0, callee_cumulative_ms / total_time_ms * 100)
-                    if total_time_ms
-                    else 0.0
-                ),
-                per_call_ms=(
-                    round(callee_cumtime * 1_000 / callee_calls) if callee_calls else 0
-                ),
-            )
-            callers_map[row_id][caller_id] = edge
+    # Much faster than pstats.Stats.sort_stats(), which uses a comparison
+    # function with multiple keys.
+    rows.sort(key=attrgetter("cumulative_ms"), reverse=True)
+
+    for key, (*_, callers) in stats.items():
+        if not callers:
+            continue
+        row_id = row_ids[key]
+        row_callers = callers_map[row_id] = {}
+        for caller_key, edge in callers.items():
+            caller_id = row_ids.get(caller_key)
+            if caller_id is None:
+                caller_id = row_ids[caller_key] = _row_id_from_pstats_key(caller_key)
+            row_callers[caller_id] = edge
             callees_map[caller_id][row_id] = edge
 
     return Profile(
@@ -185,11 +198,28 @@ def build_profile(s: pstats.Stats, path: str) -> Profile:
     )
 
 
+def _edge_stats(edge: Edge) -> RowStats:
+    calls, _, __, cumtime = edge
+    cumulative_ms = round(cumtime * 1_000)
+    total_calls = profile.total_calls
+    total_time_ms = profile.total_time_ms
+    return RowStats(
+        calls=calls,
+        calls_pct=min(100.0, calls / total_calls * 100) if total_calls else 0.0,
+        internal_ms=None,
+        cumulative_ms=cumulative_ms,
+        cumulative_ms_pct=(
+            min(100.0, cumulative_ms / total_time_ms * 100) if total_time_ms else 0.0
+        ),
+        per_call_ms=round(cumtime * 1_000 / calls) if calls else 0,
+    )
+
+
 def _build_edge_rows(
-    edges: dict[str, RowStats],
+    edges: dict[str, Edge],
 ) -> list[tuple[Row, RowStats]]:
     result = [
-        (row, edge)
+        (row, _edge_stats(edge))
         for row_id, edge in edges.items()
         if (row := profile.rows_by_id.get(row_id)) is not None
     ]
@@ -305,7 +335,7 @@ def index(request: HttpRequest) -> HttpResponse:
 def _callers_callees_view(
     request: HttpRequest,
     focal_row: Row,
-    edges: dict[str, RowStats],
+    edges: dict[str, Edge],
     opposite_url: str,
     heading: str,
     opposite_label: str,

@@ -193,14 +193,7 @@ class CalleesTests(SimpleTestCase):
 
 class RowTests(SimpleTestCase):
     def test_build_edge_rows_ignores_missing_rows(self):
-        edge = views.RowStats(
-            calls=1,
-            calls_pct=1.0,
-            internal_ms=None,
-            cumulative_ms=1,
-            cumulative_ms_pct=1.0,
-            per_call_ms=1,
-        )
+        edge = (1, 1, 0.001, 0.001)
 
         assert views._build_edge_rows({"missing": edge}) == []
 
@@ -274,17 +267,12 @@ class BuildProfileTests(SimpleTestCase):
         class ZeroTotalsStats:
             total_calls = 0
             total_tt = 0.0
-            fcn_list = [key]
             stats = {key: (0, 0, 0.0, 0.0, {caller_key: (0, 0, 0.0, 0.0)})}
-
-            def sort_stats(self, sort):
-                self.sort = sort
 
         stats = ZeroTotalsStats()
 
         profile = views.build_profile(cast(pstats.Stats, stats), "empty.pstats")
 
-        assert stats.sort == "cumulative"
         assert profile.total_calls == 0
         assert profile.total_time_ms == 0
         assert profile.rows[0].calls_pct == 0.0
